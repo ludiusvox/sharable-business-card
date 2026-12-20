@@ -19,17 +19,19 @@ export const CardDetailsTab: React.FC<CardDetailsTabProps> = ({
   const [draftRules, setDraftRules] = useState<BroadcastRules>(rules);
   const [isModified, setIsModified] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
-  const [showToast, setShowToast] = useState(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
 
   useEffect(() => {
     setDraft(profile);
     setDraftRules(rules);
     setIsModified(false);
+    setValidationError(null);
   }, [profile, rules]);
 
   const updateField = <K extends keyof CardProfile>(key: K, value: CardProfile[K]) => {
     setDraft((prev) => ({ ...prev, [key]: value }));
     setIsModified(true);
+    if (validationError) setValidationError(null);
   };
 
   const toggleRule = (key: 'quickShareVcard') => {
@@ -39,14 +41,16 @@ export const CardDetailsTab: React.FC<CardDetailsTabProps> = ({
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!draft.fullName.trim()) {
+      setValidationError('Full name cannot be empty.');
+      return;
+    }
     setIsSaving(true);
     setTimeout(() => {
       onSave(draft, draftRules);
       setIsSaving(false);
       setIsModified(false);
-      setShowToast(true);
-      setTimeout(() => setShowToast(false), 3500);
-    }, 450);
+    }, 350);
   };
 
   const companyConfigured = isCompanyConfigured(draft);
@@ -441,7 +445,7 @@ export const CardDetailsTab: React.FC<CardDetailsTabProps> = ({
                   Android Quick Share vCard Format
                 </span>
                 <span className="text-xs text-on-surface-variant">
-                  Standardized vCard 4.0 packet over Nearby Share broadcast
+                  Attach standardized vCard 3.0 (.vcf) file instead of URL-only share
                 </span>
               </div>
               <button
@@ -466,6 +470,16 @@ export const CardDetailsTab: React.FC<CardDetailsTabProps> = ({
 
           {/* Save & Update Action */}
           <div className="flex flex-col gap-3">
+            {validationError && (
+              <div
+                role="alert"
+                className="px-4 py-3 rounded-xl bg-error-container/40 text-on-error-container text-xs font-medium flex items-center gap-2"
+              >
+                <span className="material-symbols-outlined text-[18px]">error</span>
+                <span>{validationError}</span>
+              </div>
+            )}
+
             <button
               type="submit"
               disabled={isSaving}
@@ -485,16 +499,6 @@ export const CardDetailsTab: React.FC<CardDetailsTabProps> = ({
                 </>
               )}
             </button>
-
-            {showToast && (
-              <div
-                role="status"
-                className="flex items-center justify-center gap-2 p-3 rounded-xl bg-surface-container text-on-surface text-xs"
-              >
-                <span className="material-symbols-outlined text-primary text-[18px]">verified</span>
-                <span>Local profile synced. Digital card updated.</span>
-              </div>
-            )}
           </div>
         </form>
       </div>

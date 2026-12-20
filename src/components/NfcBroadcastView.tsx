@@ -1,7 +1,13 @@
 import React, { useState } from 'react';
 import { getInitials } from '../data/defaults';
 import { BroadcastRules, CardProfile, RedactableField } from '../types/card';
-import { buildShareLink, buildVCardPayload, shareVCard } from '../utils/vcard';
+import {
+  buildMailtoHref,
+  buildShareLink,
+  buildSmsHref,
+  buildVCardPayload,
+  shareVCard,
+} from '../utils/vcard';
 
 interface NfcBroadcastViewProps {
   profile: CardProfile;
@@ -13,6 +19,12 @@ interface NfcBroadcastViewProps {
   onNotify: (message: string) => void;
 }
 
+type WebNdefWindow = {
+  NDEFReader?: new () => {
+    write: (message: { records: Array<{ recordType: string; data: string }> }) => Promise<void>;
+  };
+};
+
 export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
   profile,
   rules,
@@ -22,11 +34,15 @@ export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
   onDownloadVCard,
   onNotify,
 }) => {
-  const [beamStatus, setBeamStatus] = useState<'ready' | 'transmitting' | 'sent'>('ready');
+  const [beamStatus, setBeamStatus] = useState<'ready' | 'transmitting' | 'sent' | 'fallback'>(
+    'ready'
+  );
   const [showRedactBar, setShowRedactBar] = useState(false);
   const [recipientInput, setRecipientInput] = useState('');
 
   const monogram = getInitials(profile.company || profile.fullName, 'ID');
+  const hasWebNfc =
+    typeof window !== 'undefined' && Boolean((window as unknown as WebNdefWindow).NDEFReader);
 
   const triggerBeam = async () => {
     if (window.navigator && 'vibrate' in window.navigator) {
@@ -34,28 +50,34 @@ export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
     }
     setBeamStatus('transmitting');
 
-    const win = window as unknown as {
-      NDEFReader?: new () => {
-        write: (message: { records: Array<{ recordType: string; data: string }> }) => Promise<void>;
-      };
-    };
+    const win = window as unknown as WebNdefWindow;
+    const shareUrl = buildShareLink(profile, rules.redactedFields);
 
     if (win.NDEFReader) {
       try {
         const ndef = new win.NDEFReader();
         await ndef.write({
-          records: [{ recordType: 'url', data: buildShareLink(profile) }],
+          records: [{ recordType: 'url', data: shareUrl }],
         });
-      } catch {
-        // Continue with feedback if Web NFC isn't active on the current browser
+        setBeamStatus('sent');
+        onNotify(`NFC tag / beam written for ${profile.fullName}`);
+        setTimeout(() => setBeamStatus('ready'), 2200);
+        return;
+      } catch (err) {
+        const name = (err as Error)?.name || '';
+        if (name === 'AbortError') {
+          setBeamStatus('ready');
+          return;
+        }
       }
     }
 
-    setTimeout(() => {
-      setBeamStatus('sent');
-      onNotify(`NFC AirBeam payload armed for ${profile.fullName}`);
-      setTimeout(() => setBeamStatus('ready'), 2200);
-    }, 1000);
+    // Fallback when Web NFC hardware API is unavailable (e.g. desktop or Capacitor WebView):
+    // open native Quick Share / Nearby Share instead of pretending NFC transmitted.
+    setBeamStatus('fallback');
+    onNotify('Web NFC unavailable — launching Quick Share instead');
+    await shareVCard(profile, rules.redactedFields, true, rules.quickShareVcard);
+    setTimeout(() => setBeamStatus('ready'), 1800);
   };
 
   const handleDirectSend = (e: React.FormEvent) => {
@@ -66,49 +88,62 @@ export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
       return;
     }
 
-    const shareLink = buildShareLink(profile);
+    const shareLink = buildShareLink(profile, rules.redactedFields);
     const vcardText = buildVCardPayload(profile, rules.redactedFields, true);
     const summary = `${profile.fullName} — ${profile.title}${
       profile.company ? ` at ${profile.company}` : ''
     }\n${shareLink}`;
 
     if (target.includes('@')) {
-      window.location.href = `mailto:${encodeURIComponent(target)}?subject=${encodeURIComponent(
-        `${profile.fullName} — Digital Business Card`
-      )}&body=${encodeURIComponent(`${summary}\n\n${vcardText}`)}`;
+      window.location.href = buildMailtoHref(
+        target,
+        `${profile.fullName} — Digital Business Card`,
+        `${summary}\n\n${vcardText}`
+      );
       onNotify(`Opening mail draft to ${target}`);
     } else {
-      window.location.href = `sms:${encodeURIComponent(target)}?&body=${encodeURIComponent(
-        summary
-      )}`;
+      window.location.href = buildSmsHref(target, summary);
       onNotify(`Opening message draft to ${target}`);
     }
     setRecipientInput('');
   };
 
   const handleAppShare = async (app: string) => {
-    const shareLink = buildShareLink(profile);
+    const shareLink = buildShareLink(profile, rules.redactedFields);
     const vcardText = buildVCardPayload(profile, rules.redactedFields, true);
     const summary = `${profile.fullName} — ${profile.title}${
       profile.company ? ` at ${profile.company}` : ''
     }\n${shareLink}`;
 
     if (app === 'System') {
-      const ok = await shareVCard(profile, rules.redactedFields, true);
-      if (!ok) {
-        onCopyLink();
+      const outcome = await shareVCard(
+        profile,
+        rules.redactedFields,
+        true,
+        rules.quickShareVcard
+      );
+      if (outcome === 'shared') {
+        onNotify(
+          rules.quickShareVcard
+            ? `Shared ${profile.fullName || 'sovereign-id'} vCard`
+            : 'Shared digital card link'
+        );
+      } else if (outcome === 'downloaded') {
+        onNotify(`Downloaded ${profile.fullName || 'sovereign-id'} vCard (.vcf)`);
       }
       return;
     }
 
     if (app === 'Messages') {
-      window.location.href = `sms:?&body=${encodeURIComponent(summary)}`;
+      window.location.href = buildSmsHref('', summary);
       return;
     }
     if (app === 'Email') {
-      window.location.href = `mailto:?subject=${encodeURIComponent(
-        `${profile.fullName} — Digital Business Card`
-      )}&body=${encodeURIComponent(`${summary}\n\n${vcardText}`)}`;
+      window.location.href = buildMailtoHref(
+        '',
+        `${profile.fullName} — Digital Business Card`,
+        `${summary}\n\n${vcardText}`
+      );
       return;
     }
     onDownloadVCard();
@@ -131,7 +166,7 @@ export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
               <span className="material-symbols-outlined text-[24px]">arrow_back</span>
             </button>
             <h1 className="font-display text-lg lg:text-xl font-bold text-on-surface tracking-tight truncate">
-              NFC Broadcast Mode
+              NFC &amp; Quick Share
             </h1>
           </div>
 
@@ -155,13 +190,14 @@ export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
             </span>
             <span className="text-[11px] font-semibold uppercase tracking-wider text-secondary">
               {beamStatus === 'transmitting'
-                ? 'NFC AirBeam Transmitting'
+                ? 'Arming Share Payload'
                 : beamStatus === 'sent'
-                ? 'NFC Payload Ready'
-                : 'NFC AirBeam Active'}
-            </span>
-            <span className="text-[10px] font-bold text-on-surface-variant font-mono tabular-nums">
-              0.4m Range
+                ? 'NFC Payload Written'
+                : beamStatus === 'fallback'
+                ? 'Quick Share Dispatched'
+                : hasWebNfc
+                ? 'Web NFC Ready'
+                : 'Quick Share Ready'}
             </span>
           </div>
 
@@ -239,7 +275,7 @@ export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
                   </span>
                 </>
               )}
-              <span className="text-primary">FIDO2 VERIFIED</span>
+              <span className="text-primary">VCARD 3.0</span>
             </div>
 
             {/* Bottom Card Row */}
@@ -253,21 +289,23 @@ export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
                 </span>
               </div>
               <div className="flex items-center gap-1.5 text-on-surface-variant">
-                <span className="material-symbols-outlined text-[18px]">wallet</span>
+                <span className="material-symbols-outlined text-[18px]">share</span>
                 <span className="text-[11px] text-on-surface font-semibold">
                   {beamStatus === 'transmitting'
-                    ? 'Beaming...'
+                    ? 'Sending...'
                     : beamStatus === 'sent'
-                    ? 'Ready'
-                    : 'Tap to Beam'}
+                    ? 'Written'
+                    : hasWebNfc
+                    ? 'Tap to Beam'
+                    : 'Tap to Share'}
                 </span>
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 text-xs text-on-surface-variant">
+          <div className="flex items-center gap-2 text-xs text-on-surface-variant text-center">
             <span
-              className={`material-symbols-outlined text-[16px] text-tertiary ${
+              className={`material-symbols-outlined text-[16px] text-tertiary shrink-0 ${
                 beamStatus === 'transmitting' ? 'animate-spin' : ''
               }`}
             >
@@ -275,8 +313,10 @@ export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
             </span>
             <span>
               {beamStatus === 'transmitting'
-                ? 'Preparing cryptographic vCard packet over NFC...'
-                : 'Tap card above or dispatch via system share below'}
+                ? 'Preparing digital card payload...'
+                : hasWebNfc
+                ? 'Tap card above to write Web NFC or dispatch via system share'
+                : 'Tap card above to launch Quick Share or choose a channel below'}
             </span>
           </div>
         </div>
@@ -298,7 +338,7 @@ export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
                   {profile.fullName.trim()} - Digital Business Card
                 </span>
                 <span className="text-xs text-on-surface-variant truncate">
-                  PassCard vCard &amp; NFC Beam
+                  {rules.quickShareVcard ? 'vCard 3.0 (.vcf) & Quick Share' : 'Direct Share Link'}
                 </span>
               </div>
             </div>
@@ -321,7 +361,9 @@ export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
               className="flex items-center gap-1.5 px-3.5 py-2 bg-surface-container-high hover:bg-surface-bright rounded-full shrink-0 active:scale-95 transition-all text-on-surface"
             >
               <span className="material-symbols-outlined text-[18px] text-tertiary">cell_tower</span>
-              <span className="text-xs font-semibold whitespace-nowrap">NFC Tap Beam</span>
+              <span className="text-xs font-semibold whitespace-nowrap">
+                {hasWebNfc ? 'NFC Tap Beam' : 'Quick Share'}
+              </span>
             </button>
 
             <button
@@ -386,7 +428,7 @@ export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
             </div>
           )}
 
-          {/* Direct Recipient Dispatch (No dummy contacts) */}
+          {/* Direct Recipient Dispatch */}
           <form onSubmit={handleDirectSend} className="px-5 pt-4 flex flex-col gap-2">
             <label
               htmlFor="direct-recipient"
@@ -407,7 +449,7 @@ export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
                 type="submit"
                 className="h-11 px-4 rounded-xl bg-primary-container hover:bg-inverse-primary text-on-primary-container text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
               >
-                Send Pass
+                Send Card
               </button>
             </div>
           </form>
@@ -420,10 +462,12 @@ export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
               </div>
               <div className="flex flex-col min-w-0">
                 <span className="text-sm font-semibold text-on-surface">
-                  Quick Share &amp; NFC Beam
+                  Quick Share &amp; NFC
                 </span>
                 <span className="text-xs text-on-surface-variant truncate">
-                  Hold phones back-to-back or use Android Share below
+                  {hasWebNfc
+                    ? 'Hold NFC tag/phone close or use Android Share below'
+                    : 'Share via Android Quick Share, Messages, Email, or .vcf'}
                 </span>
               </div>
             </div>
@@ -433,7 +477,7 @@ export const NfcBroadcastView: React.FC<NfcBroadcastViewProps> = ({
               onClick={triggerBeam}
               className="px-3.5 py-2 rounded-lg bg-surface-container-high hover:bg-surface-bright text-xs font-semibold text-primary whitespace-nowrap shrink-0 transition-colors"
             >
-              Arm Beam
+              {hasWebNfc ? 'Arm NFC' : 'Share Now'}
             </button>
           </div>
 

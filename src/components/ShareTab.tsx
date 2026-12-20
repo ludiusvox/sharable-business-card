@@ -80,7 +80,7 @@ export const ShareTab: React.FC<ShareTabProps> = ({
                 Share Format
               </span>
               <span className="text-sm font-semibold text-on-surface">
-                {rules.quickShareVcard ? 'vCard 4.0 + Link' : 'Direct URL Only'}
+                {rules.quickShareVcard ? 'vCard 3.0 (.vcf)' : 'Direct URL Only'}
               </span>
             </div>
           </div>

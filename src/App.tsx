@@ -1,9 +1,10 @@
 import { Capacitor } from '@capacitor/core';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BootSetupScreen } from './components/BootSetupScreen';
 import { BottomNav } from './components/BottomNav';
 import { CardDetailsTab } from './components/CardDetailsTab';
 import { NfcBroadcastView } from './components/NfcBroadcastView';
+import { SharedCardRecipientView } from './components/SharedCardRecipientView';
 import { ShareSheetModal } from './components/ShareSheetModal';
 import { ShareTab } from './components/ShareTab';
 import { TopBar } from './components/TopBar';
@@ -20,6 +21,8 @@ import {
 import {
   buildShareLink,
   copyText,
+  downloadVCard,
+  parseSharedCardFromUrl,
   shareVCard,
 } from './utils/vcard';
 
@@ -50,12 +53,20 @@ function readSetupComplete(profile: CardProfile): boolean {
   }
 }
 
+function loadInitialCardState(): { profile: CardProfile; setupComplete: boolean } {
+  const profile = readStoredObject(STORAGE_KEYS.profile, createEmptyProfile);
+  return {
+    profile,
+    setupComplete: readSetupComplete(profile),
+  };
+}
+
 export default function App() {
-  const [profile, setProfile] = useState<CardProfile>(() =>
-    readStoredObject(STORAGE_KEYS.profile, createEmptyProfile)
-  );
-  const [setupComplete, setSetupComplete] = useState<boolean>(() =>
-    readSetupComplete(readStoredObject(STORAGE_KEYS.profile, createEmptyProfile))
+  const [initialState] = useState(loadInitialCardState);
+  const [profile, setProfile] = useState<CardProfile>(initialState.profile);
+  const [setupComplete, setSetupComplete] = useState<boolean>(initialState.setupComplete);
+  const [sharedRecipientCard, setSharedRecipientCard] = useState<CardProfile | null>(() =>
+    typeof window !== 'undefined' ? parseSharedCardFromUrl(window.location.search) : null
   );
   const [activeTab, setActiveTab] = useState<AppTab>('share');
   const [rules, setRules] = useState<BroadcastRules>(() =>
@@ -65,6 +76,7 @@ export default function App() {
   const [shareSheetOpen, setShareSheetOpen] = useState(false);
   const [nfcBroadcastOpen, setNfcBroadcastOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     try {
@@ -90,13 +102,32 @@ export default function App() {
     }
   }, [setupComplete]);
 
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
   const notify = useCallback((message: string) => {
     setToastMessage(message);
-    window.clearTimeout((window as unknown as { __sovToast?: number }).__sovToast);
-    (window as unknown as { __sovToast?: number }).__sovToast = window.setTimeout(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
       setToastMessage(null);
+      toastTimerRef.current = null;
     }, 3000);
   }, []);
+
+  const handleDismissSharedCard = () => {
+    setSharedRecipientCard(null);
+    if (typeof window !== 'undefined') {
+      const cleanUrl = `${window.location.origin}${window.location.pathname}`;
+      window.history.replaceState({}, '', cleanUrl);
+    }
+  };
 
   const handleCompleteBootSetup = (createdProfile: CardProfile) => {
     setProfile(createdProfile);
@@ -115,22 +146,36 @@ export default function App() {
   };
 
   const handleCopyShareLink = async () => {
-    const url = buildShareLink(profile);
+    const url = buildShareLink(profile, rules.redactedFields);
     const ok = await copyText(url);
     notify(ok ? 'Shareable digital card link copied' : 'Unable to copy link');
   };
 
-  const handleDownloadVCard = async () => {
-    const shared = await shareVCard(profile, rules.redactedFields, true);
-    if (shared) {
-      notify(`Shared ${profile.fullName || 'sovereign-id'} vCard via Nearby Share`);
-    } else {
-      notify(`Downloaded ${profile.fullName || 'sovereign-id'} vCard (.vcf)`);
+  const handleExportVCardFile = async (targetProfile: CardProfile = profile) => {
+    const redacted = targetProfile === profile ? rules.redactedFields : [];
+    const outcome = await downloadVCard(targetProfile, redacted, true);
+    const holder = targetProfile.fullName.trim() || 'sovereign-id';
+    if (outcome === 'downloaded') {
+      notify(`Downloaded ${holder} vCard (.vcf)`);
+    } else if (outcome === 'shared') {
+      notify(`Exported ${holder} vCard (.vcf)`);
     }
   };
 
   const handleSaveCardDetails = (nextProfile: CardProfile, nextRules: BroadcastRules) => {
-    setProfile(nextProfile);
+    setProfile({
+      ...nextProfile,
+      fullName: nextProfile.fullName.trim() || profile.fullName,
+      title: nextProfile.title.trim(),
+      company: nextProfile.company.trim(),
+      department: nextProfile.department.trim(),
+      officeAddress: nextProfile.officeAddress.trim(),
+      taxId: nextProfile.taxId.trim(),
+      phone: nextProfile.phone.trim(),
+      email: nextProfile.email.trim(),
+      linkedinUrl: nextProfile.linkedinUrl.trim(),
+      websiteUrl: nextProfile.websiteUrl.trim(),
+    });
     setRules(nextRules);
     notify('Card details saved successfully');
   };
@@ -149,22 +194,41 @@ export default function App() {
 
   const handleOpenAndroidShare = async () => {
     if (Capacitor.isNativePlatform()) {
-      await shareVCard(profile, rules.redactedFields, true);
+      const outcome = await shareVCard(
+        profile,
+        rules.redactedFields,
+        true,
+        rules.quickShareVcard
+      );
+      if (outcome === 'shared') {
+        notify(
+          rules.quickShareVcard
+            ? `Shared ${profile.fullName || 'sovereign-id'} vCard`
+            : 'Shared digital card link'
+        );
+      }
       return;
     }
-    const shareUrl = buildShareLink(profile);
-    if (navigator.share) {
-      try {
-        await navigator.share({
-          title: `${profile.fullName} — Digital Business Pass`,
-          text: `${profile.title}${profile.company ? ` · ${profile.company}` : ''}`,
-          url: shareUrl,
-        });
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      const outcome = await shareVCard(
+        profile,
+        rules.redactedFields,
+        true,
+        rules.quickShareVcard
+      );
+      if (outcome === 'shared' || outcome === 'cancelled') {
+        if (outcome === 'shared') {
+          notify(
+            rules.quickShareVcard
+              ? `Shared ${profile.fullName || 'sovereign-id'} vCard`
+              : 'Shared digital card link'
+          );
+        }
         return;
-      } catch {
-        // Fall back to custom Android Fast Exchange sheet if cancelled or blocked in iframe
       }
     }
+
     setShareSheetOpen(true);
   };
 
@@ -177,6 +241,29 @@ export default function App() {
     setSetupComplete(false);
     setActiveTab('share');
   };
+
+  if (sharedRecipientCard) {
+    return (
+      <>
+        <SharedCardRecipientView
+          profile={sharedRecipientCard}
+          onDownloadVCard={() => handleExportVCardFile(sharedRecipientCard)}
+          onCopyText={handleCopy}
+          onDismiss={handleDismissSharedCard}
+        />
+        {toastMessage && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[60] max-w-[90vw] px-4 py-2.5 rounded-xl bg-surface-container-highest text-on-surface text-xs font-semibold shadow-2xl border border-primary/30 flex items-center gap-2 whitespace-nowrap"
+          >
+            <span className="material-symbols-outlined text-primary text-[16px]">check_circle</span>
+            <span className="truncate">{toastMessage}</span>
+          </div>
+        )}
+      </>
+    );
+  }
 
   // Boot-up screen loads on startup whenever no personal card has been initialized yet
   if (!setupComplete) {
@@ -194,7 +281,7 @@ export default function App() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         onOpenNfcBroadcast={() => setNfcBroadcastOpen(true)}
-        onDownloadVCard={handleDownloadVCard}
+        onDownloadVCard={() => handleExportVCardFile(profile)}
         onCopyShareLink={handleCopyShareLink}
         onResetSetup={handleResetSetup}
       />
@@ -208,7 +295,7 @@ export default function App() {
             onOpenShareSheet={handleOpenAndroidShare}
             onOpenNfcBeam={() => setNfcBroadcastOpen(true)}
             onCopyText={handleCopy}
-            onDownloadVCard={handleDownloadVCard}
+            onDownloadVCard={() => handleExportVCardFile(profile)}
           />
         )}
 
@@ -228,7 +315,7 @@ export default function App() {
         profile={profile}
         onClose={() => setShareSheetOpen(false)}
         onTriggerNearbyShare={() => setNfcBroadcastOpen(true)}
-        onDownloadVCard={handleDownloadVCard}
+        onDownloadVCard={() => handleExportVCardFile(profile)}
         onCopyLink={handleCopyShareLink}
       />
 
@@ -239,7 +326,7 @@ export default function App() {
           onBack={() => setNfcBroadcastOpen(false)}
           onToggleRedact={handleToggleRedact}
           onCopyLink={handleCopyShareLink}
-          onDownloadVCard={handleDownloadVCard}
+          onDownloadVCard={() => handleExportVCardFile(profile)}
           onNotify={notify}
         />
       )}

@@ -77,7 +77,7 @@ export const BootSetupScreen: React.FC<BootSetupScreenProps> = ({
             Set up your personal business card
           </h1>
           <p className="text-sm sm:text-base text-on-surface-variant mt-2 leading-relaxed">
-            Enter your real credentials once to generate your single active digital card, scannable QR code, and Google Wallet pass. Every field can be updated anytime in Card Details.
+            Enter your real credentials once to generate your single active digital card, scannable offline QR code, and Quick Share vCard (.vcf). Every field can be updated anytime in Card Details.
           </p>
         </div>
 

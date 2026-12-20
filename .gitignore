@@ -9,5 +9,6 @@ coverage/
 .idea/
 *.jks
 *.keystore
+keystore.properties
 *.apk
 *.aab

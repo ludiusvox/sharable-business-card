@@ -1,4 +1,4 @@
-import { BroadcastRules, CardProfile } from '../types/card';
+import type { BroadcastRules, CardProfile } from '../types/card.ts';
 
 function generateCardIdentifiers() {
   const num4 = Math.floor(1000 + Math.random() * 9000);
